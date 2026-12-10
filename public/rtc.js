@@ -22,6 +22,7 @@ let STATUS_RETURN = "STATUS_RETURN"//今返答して再回答を待ってる最�
 
 let MES_INIT = { "en": "Please join by pressing the Connect button.", "ja": "接続ボタンを押してください。↑" };
 let MES_DISCONNECT = { "en": "Disconnected.", "ja": "切断しました。" };
+let MES_OPPONENT_LEFT = { "en": "Your opponent left the game.", "ja": "対戦相手が退室しました。" };
 let MES_MATCHING = { "en": "Searching player.", "ja": "対戦相手を探しています。" };
 let MES_CONNECT = { "en": "Game with @ begins.", "ja": "@との対局を始めます。" };
 let MES_YOUBLUE = { "en": "You are Blue.", "ja": "あなたは青です。" };
@@ -49,6 +50,7 @@ let peer;
 let skywayContext;
 let localMember;
 let localDataStream;
+let activeSession;
 
 const ROOM_NAME = "colamone-vs-room";
 
@@ -90,64 +92,106 @@ async function fetchSkyWayToken() {
     return json.token;
 }
 
-async function createPeer() {
-    const sdk = window.SkyWayRoomSDK;
-    if (!sdk) {
-        throw new Error('SkyWay SDK not loaded');
+// A session owns its SDK objects. Invalidate it before asynchronous teardown so
+// delayed joins, subscriptions and events cannot revive a disconnected game.
+function isActiveSession(session) {
+    return activeSession === session;
+}
+
+function checkSession(session) {
+    if (!isActiveSession(session)) {
+        throw new Error('connection cancelled');
     }
+}
 
-    resetPeerState();
+async function releaseSession(session) {
+    if (!session) return;
+    try {
+        if (session.member) await session.member.leave();
+    } catch (e) {
+        console.log(e?.message || e);
+    } finally {
+        try {
+            if (session.room) await session.room.dispose();
+        } catch (e) {
+            console.log(e?.message || e);
+        } finally {
+            try {
+                // SDK 2.4.0 dispose() returns void.
+                if (session.context) session.context.dispose();
+            } catch (e) {
+                console.log(e?.message || e);
+            }
+        }
+    }
+}
+
+async function createPeer(session) {
+    const sdk = window.SkyWayRoomSDK;
+    if (!sdk) throw new Error('SkyWay SDK not loaded');
     const token = await fetchSkyWayToken();
-    skywayContext = await sdk.SkyWayContext.Create(token);
-
+    checkSession(session);
+    session.context = await sdk.SkyWayContext.Create(token);
+    checkSession(session);
+    skywayContext = session.context;
     peer.open = true;
     peer.disconnected = false;
 }
 
-async function subscribeDataPublication(publication) {
-    if (!localMember || !publication || publication.publisher.id === localMember.id) {
+async function subscribeDataPublication(publication, session) {
+    if (!isActiveSession(session) || !publication ||
+        publication.publisher.id === session.member.id || publication.contentType !== 'data') {
         return;
     }
-    if (publication.contentType !== 'data') {
-        return;
-    }
-
     try {
-        const { stream } = await localMember.subscribe(publication.id);
+        const { stream } = await session.member.subscribe(publication.id);
+        if (!isActiveSession(session)) return;
         stream.onData.add((data) => {
-            recv(data, publication.publisher.id);
+            if (isActiveSession(session)) recv(data, publication.publisher.id);
         });
     } catch (e) {
         console.log(e?.message || e);
     }
 }
 
-async function joinRoomAndBind() {
+async function joinRoomAndBind(session) {
     const sdk = window.SkyWayRoomSDK;
-    room = await sdk.SkyWayRoom.FindOrCreate(skywayContext, {
+    session.room = await sdk.SkyWayRoom.FindOrCreate(session.context, {
         type: 'p2p',
         name: ROOM_NAME,
     });
-
+    checkSession(session);
+    room = session.room;
     // name は文字種制限で invalidParameter になりやすいため、SDK側の自動IDを使う
-    localMember = await room.join();
+    session.member = await session.room.join();
+    checkSession(session);
+    localMember = session.member;
     peer.id = localMember.id;
+    session.stream = await sdk.SkyWayStreamFactory.createDataStream();
+    checkSession(session);
+    await session.member.publish(session.stream);
+    checkSession(session);
+    localDataStream = session.stream;
 
-    localDataStream = await sdk.SkyWayStreamFactory.createDataStream();
-    await localMember.publish(localDataStream);
-
-    room.publications.forEach((publication) => {
-        subscribeDataPublication(publication);
+    session.room.publications.forEach((publication) => {
+        subscribeDataPublication(publication, session);
     });
-
-    room.onStreamPublished.add(({ publication }) => {
-        subscribeDataPublication(publication);
+    session.room.onStreamPublished.add(({ publication }) => {
+        subscribeDataPublication(publication, session);
     });
-
-    room.onClosed.add(() => {
-        $('#status').text('disconnect');
+    session.room.onMemberLeft.add(({ member }) => {
+        if (!isActiveSession(session) || !connect_pid || member.id !== connect_pid) return;
+        if (status === STATUS_PLAYING) {
+            disconnect();
+            printMes(MES_OPPONENT_LEFT);
+        } else if (status === STATUS_RETURN) {
+            connect_pid = "";
+            status = STATUS_OFFER;
+        }
     });
-
+    session.room.onClosed.add(() => {
+        if (isActiveSession(session)) disconnect();
+    });
     $('#status').text("Connect...");
 }
 
@@ -158,20 +202,28 @@ $(function () {
 
 //接続
 async function init_peer() {
+    // Ignore repeated Connect clicks while joining or already connected.
+    if (activeSession) return;
+    const session = { connecting: true };
+    activeSession = session;
     inc_disconnect = inc_disconnect_MAX;
     status = STATUS_OFFER;
+    resetPeerState();
 
     try {
-        if (!peer || peer.disconnected || peer.destroyed || !skywayContext) {
-            $('#status').text("connecting...");
-            await createPeer();
-        }
-
-        await joinRoomAndBind();
+        $('#status').text("connecting...");
+        await createPeer(session);
+        await joinRoomAndBind(session);
     } catch (e) {
-        console.log(e?.message || e);
-        $('#status').text("connect error");
+        if (isActiveSession(session)) {
+            console.log(e?.message || e);
+            disconnect();
+            $('#status').text("connect error");
+        }
         return;
+    } finally {
+        session.connecting = false;
+        if (!isActiveSession(session)) void releaseSession(session);
     }
 
     inc_offer = 0;
@@ -205,6 +257,7 @@ function offerloop() {
         if (status == STATUS_RETURN) {
             inc_timeout = inc_timeout - 1;
             if (inc_timeout < 0) {
+                connect_pid = "";
                 status = STATUS_OFFER;
             }
         }
@@ -222,12 +275,10 @@ function disconnect() {
     inc_timeout = inc_timeout_MAX;
     inc_offer = 0;
 
-    if (room) {
-        room.close().catch((e) => console.log(e?.message || e));
-    }
-    if (skywayContext) {
-        skywayContext.dispose().catch((e) => console.log(e?.message || e));
-    }
+    const session = activeSession;
+    activeSession = null;
+    // A pending connection releases its own resources in init_peer's finally.
+    if (session && !session.connecting) void releaseSession(session);
 
     room = null;
     skywayContext = null;
@@ -242,6 +293,8 @@ function disconnect() {
     status = STATUS_NONE;
     connect_pid = "";
     turn_player = null;
+    thinking = false;
+    hover_piece = null;
     $("body").addClass("body_0");
     $("body").removeClass("body_1");
     $("body").removeClass("body_2");
@@ -297,6 +350,7 @@ function recv(data, src) {
                 printMes(MES_YOURED);
                 blink();
             } else if (data.pid == connect_pid && data.message == COLAMONE_NO) {
+                connect_pid = "";
                 status = STATUS_OFFER;//待ち状態に戻る。
             } else {
                 //無視。   
