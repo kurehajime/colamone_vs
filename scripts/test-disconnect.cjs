@@ -90,3 +90,46 @@ test('duplicate Connect clicks do not create multiple sessions', async () => {
     const pending = h.run('init_peer()'); await tick(); await h.run('init_peer()');
     assert.equal(h.sessions.length, 1); joinGate.resolve(); await pending;
 });
+for (const exit of ['rejection', 'timeout', 'candidate departure']) {
+    test(`${exit} resumes matching on the same connection despite former candidate departure`, async () => {
+        const h = setup(); await h.run('init_peer()');
+        const session = h.run('activeSession');
+        const timer = h.run('ObjOfferInterval');
+        h.run('recv({ message: COLAMONE_OFFER, pid: "candidate", map: {} }, "candidate")');
+        assert.equal(h.run('status'), 'STATUS_RETURN');
+        assert.equal(h.run('connect_pid'), 'candidate');
+        if (exit === 'rejection') {
+            h.run('recv({ message: COLAMONE_NO, pid: "candidate" }, "candidate")');
+        } else if (exit === 'timeout') {
+            h.run('for (let i = 0; i <= inc_timeout_MAX; i++) offerloop()');
+        } else {
+            session.room.onMemberLeft.fire({ member: { id: 'unrelated' } });
+            assert.equal(h.run('status'), 'STATUS_RETURN');
+            assert.equal(h.run('connect_pid'), 'candidate');
+            session.room.onMemberLeft.fire({ member: { id: 'candidate' } });
+        }
+        assert.equal(h.run('status'), 'STATUS_OFFER');
+        assert.equal(h.run('connect_pid'), '');
+        session.room.onMemberLeft.fire({ member: { id: 'candidate' } });
+        assert.equal(h.run('status'), 'STATUS_OFFER');
+        assert.equal(h.run('activeSession'), session);
+        assert.equal(h.run('ObjOfferInterval'), timer);
+        assert.equal(h.run('!peer.disconnected && localMember === activeSession.member'), true);
+        assert.equal(h.ui.get('#initpeer').classes.has('btnactive'), true);
+        assert.deepEqual(h.calls, []);
+        assert.doesNotMatch(h.ui.get('#logmessage').value, /opponent left|Disconnected/);
+        h.run('inc_offer = 4; offerloop()');
+        assert.equal(h.ui.get('#status').value, 'sending...');
+        h.run('recv({ message: COLAMONE_OFFER, pid: "next-candidate", map: {} }, "next-candidate")');
+        assert.equal(h.run('status'), 'STATUS_RETURN');
+        assert.equal(h.run('connect_pid'), 'next-candidate');
+    });
+}
+test('stale candidate ID alone cannot end an offering connection', async () => {
+    const h = setup(); await h.run('init_peer()');
+    h.run('connect_pid = "former-candidate"');
+    h.sessions[0].room.onMemberLeft.fire({ member: { id: 'former-candidate' } });
+    assert.equal(h.run('status'), 'STATUS_OFFER');
+    assert.equal(h.run('peer.disconnected'), false);
+    assert.deepEqual(h.calls, []);
+});

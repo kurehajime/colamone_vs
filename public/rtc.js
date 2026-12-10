@@ -180,9 +180,13 @@ async function joinRoomAndBind(session) {
         subscribeDataPublication(publication, session);
     });
     session.room.onMemberLeft.add(({ member }) => {
-        if (isActiveSession(session) && connect_pid && member.id === connect_pid) {
+        if (!isActiveSession(session) || !connect_pid || member.id !== connect_pid) return;
+        if (status === STATUS_PLAYING) {
             disconnect();
             printMes(MES_OPPONENT_LEFT);
+        } else if (status === STATUS_RETURN) {
+            connect_pid = "";
+            status = STATUS_OFFER;
         }
     });
     session.room.onClosed.add(() => {
@@ -253,6 +257,7 @@ function offerloop() {
         if (status == STATUS_RETURN) {
             inc_timeout = inc_timeout - 1;
             if (inc_timeout < 0) {
+                connect_pid = "";
                 status = STATUS_OFFER;
             }
         }
@@ -345,6 +350,7 @@ function recv(data, src) {
                 printMes(MES_YOURED);
                 blink();
             } else if (data.pid == connect_pid && data.message == COLAMONE_NO) {
+                connect_pid = "";
                 status = STATUS_OFFER;//待ち状態に戻る。
             } else {
                 //無視。   
